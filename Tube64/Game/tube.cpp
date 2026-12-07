@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <SDL2/SDL.h>
+#include <math.h>
+
+#include "hires.h"
 
 #include "Type.h"
 
@@ -210,14 +213,659 @@ u16 VRAMBuffer[320*200]; //видеобуфер для SDL2
 static SDL_Renderer *renderer=NULL;
 static SDL_Window   *window  =NULL;
 static SDL_Texture  *texture =NULL;
+static SDL_Texture  *texture_big=NULL; //320x200 upscaled x6 with nearest, then filtered to the screen (sharp bilinear)
 
-void ToScreen(void) //переброс видеобуфера игры в видеобуфер SDL2 с конверсией палитры и отправкой в окно
+//---- high resolution output --------------------------------------------------------------
+//The game still draws everything (sprites, HUD, ships) into the 320x200 8-bit buffer. The tunnel, which is the
+//only 3D part (omni_map lookup renderer), is additionally re-rendered at high resolution with bilinear texture
+//filtering. Pixels that the game changed after the tunnel was drawn (ships, HUD, stars...) are detected by
+//comparing the final buffer with a snapshot taken right after the tunnel, and are drawn over the hires tunnel.
+
+struct TunLayer
 {
+ int snapped;
+ int x0,y0,w,h,sx,sy;
+ const u8 *tex;
+ u16 scroll;
+ int stars;            //1 - a starfield was requested for this layer
+ i16 star_a1;
+ int star_n;
+ int star_sx,star_sy;  //star center (scroll_x/y) in window coordinates
+ int star_ww,star_wh;  //window size used for star clipping
+ u8 snap[320*200];
+};
+
+static TunLayer tl[2];
+static int tl_n=0;
+
+static void TL_Begin(int tex,i16 scroll) //called from CPP_omni_map
+{
+ if(tl_n>=2)return;
+ TunLayer &L=tl[tl_n++];
+ int off=vec_screen-WScreen;
+ L.snapped=0;
+ L.stars=0;
+ L.x0=off%320;
+ L.y0=off/320;
+ L.w=vec_window_width&0xFFE0;
+ L.h=vec_window_height;
+ L.sx=tube_scroll_x;
+ L.sy=tube_scroll_y;
+ L.tex=(const u8*)(SP<u8>)tex;
+ L.scroll=(u16)scroll;
+ if(L.x0<0||L.y0<0||L.x0+L.w>320||L.y0+L.h>200||L.w<=0||L.h<=0)tl_n--; //unexpected geometry: ignore
+}
+
+static void TL_Snap(void) //called from CPP_new_starfield, i.e. after omni_map and fade_zone
+{
+ if(tl_n<=0)return;
+ TunLayer &L=tl[tl_n-1];
+ if(L.snapped)return;
+ const u8 *scr=(const u8*)(SP<u8>)WScreen;
+ for(int y=0;y<L.h;y++)memcpy(L.snap+y*L.w,scr+(L.y0+y)*320+L.x0,L.w);
+ L.snapped=1;
+}
+
+static int         hr_ok=0;               //1 - high resolution output is active
+static int         hr_w=0,hr_h=0;         //size of the hires tunnel buffer
+static int         hr_outw=0,hr_outh=0;   //renderer output size the buffers were built for
+static u32        *hr_buf=NULL;
+static SDL_Texture *hr_tex=NULL;          //hires tunnel (linear)
+static SDL_Texture *ovl_small=NULL;       //320x200 overlay with alpha (nearest)
+static SDL_Texture *ovl_big=NULL;         //overlay upscaled x6 (nearest), then filtered to the screen
+static u32         ovl[320*200];
+
+//3D model triangles (ships, enemies...) collected by CPP_move_it and rasterized at high resolution in ToScreenHires
+#define MAX_MTRI 8192
+static HRTri mtri[MAX_MTRI];
+static int   mwin[MAX_MTRI][4];   //window x0,y0,w,h in low-res pixels
+static int   mtri_n=0;
+static int   mobj[MAX_MTRI];       //object index of every collected triangle (one CPP_move_it call = one object)
+static float mcen[MAX_MTRI][2];    //tunnel center (scroll_x/y) in window coordinates when the triangle was added
+static int   cur_obj=0;
+static u32   g_item=0;                 //entity pointer of the draw item currently passed to CPP_move_it
+static int   cur_bullet=0;
+static int   mbullet[MAX_MTRI];        //1 if the triangle belongs to a bullet (shot)
+
+static void MT_SetItem(u32 p){g_item=p;}
+
+static void MT_BeginObject(void)
+{
+ cur_obj++;
+ u32 lo=(u32)(uintptr_t)bullets;
+ cur_bullet=(u32)(g_item-lo)<1020u*2u; //the bullets array holds 34 slots * 30 bytes per player
+}
+
+static u32  *ml_buf=NULL;          //supersampled premultiplied model layer
+static size_t ml_size=0;
+
+//scales a collected triangle to supersampled layer coordinates; returns 0 if it is completely clipped away
+static int MT_Prepare(int i,int ss,HRTri *out,int *ax0,int *ay0,int *ax1,int *ay1)
+{
+ const float S=(float)hr_w/320.0f;
+ HRTri t=mtri[i];
+ for(int k=0;k<3;k++)
+ {
+  t.x[k]=(t.x[k]+mwin[i][0])*S;
+  t.y[k]=(t.y[k]+mwin[i][1])*S;
+ }
+ int cx0=(int)floorf(mwin[i][0]*S+0.5f),cy0=(int)floorf(mwin[i][1]*S+0.5f);
+ int cx1=(int)floorf((mwin[i][0]+mwin[i][2])*S+0.5f),cy1=(int)floorf((mwin[i][1]+mwin[i][3])*S+0.5f);
+ if(cx1>hr_w)cx1=hr_w;
+ if(cy1>hr_h)cy1=hr_h;
+ float mnx=t.x[0],mxx=t.x[0],mny=t.y[0],mxy=t.y[0];
+ for(int k=1;k<3;k++)
+ {
+  if(t.x[k]<mnx)mnx=t.x[k];
+  if(t.x[k]>mxx)mxx=t.x[k];
+  if(t.y[k]<mny)mny=t.y[k];
+  if(t.y[k]>mxy)mxy=t.y[k];
+ }
+ int x0=(int)floorf(mnx),y0=(int)floorf(mny),x1=(int)ceilf(mxx)+1,y1=(int)ceilf(mxy)+1;
+ if(x0<cx0)x0=cx0;
+ if(y0<cy0)y0=cy0;
+ if(x1>cx1)x1=cx1;
+ if(y1>cy1)y1=cy1;
+ if(x0>=x1||y0>=y1)return 0;
+ for(int k=0;k<3;k++){t.x[k]*=ss;t.y[k]*=ss;}
+ t.cx0=cx0*ss;t.cy0=cy0*ss;t.cx1=cx1*ss;t.cy1=cy1*ss;
+ *out=t;*ax0=x0;*ay0=y0;*ax1=x1;*ay1=y1;
+ return 1;
+}
+
+static int MT_Active(void)
+{
+ return hr_ok&&tl_n>0&&tl[tl_n-1].snapped&&mtri_n<MAX_MTRI;
+}
+
+//returns 1 if the face was taken over by the high resolution renderer
+static int MT_Add(const char *j,const double *hx,const double *hy,int obj_flags)
+{
+ int m=(u8)j[0];
+ int type,gh=0,key=0;
+ float L0,L1,L2;
+ switch(m)
+ {
+  case 0:  type=0;break;
+  case 2:  type=2;break;
+  case 3:  type=2;key=1;break;
+  case 4:  type=1;break;
+  case 5:  type=3;break;
+  case 6:  type=3;key=1;break;
+  case 12: case 13: case 18: case 19: type=2;gh=1;break;
+  case 14: case 15: type=0;gh=1;break;
+  case 16: case 17: type=1;gh=1;break;
+  case 20: case 21: type=3;gh=1;break;
+  case 22: case 23: type=2;gh=1;key=1;break;
+  case 24: case 25: type=3;gh=1;key=1;break;
+  default: return 0;
+ }
+ if(m==0||m==14||m==15)
+ {
+  L0=L1=L2=(obj_flags&1)?32.0f:(float)(u8)j[12];
+ }
+ else
+ {
+  L0=(float)(u8)j[12];L1=(float)(u8)j[13];L2=(float)(u8)j[14];
+ }
+
+ HRTri &t=mtri[mtri_n];
+ int idx[3]={(u8)j[3],(u8)j[4],(u8)j[5]};
+ for(int k=0;k<3;k++)
+ {
+  t.x[k]=(float)hx[idx[k]];
+  t.y[k]=(float)hy[idx[k]];
+  t.u[k]=(float)(u8)j[6+2*k];
+  t.v[k]=(float)(u8)j[7+2*k];
+ }
+ t.sh[0]=L0;t.sh[1]=L1;t.sh[2]=L2;
+ t.type=type;t.gh=gh;t.key=key;
+ t.colour=(u8)j[2];
+ t.tex=(type>=2)?(const u8*)(SP<u8>)vec_map:NULL;
+ int off=vec_screen-WScreen;
+ mwin[mtri_n][0]=off%320;
+ mwin[mtri_n][1]=off/320;
+ mwin[mtri_n][2]=vec_window_width;
+ mwin[mtri_n][3]=vec_window_height;
+ mobj[mtri_n]=cur_obj;
+ mbullet[mtri_n]=cur_bullet;
+ mcen[mtri_n][0]=(float)scroll_x;
+ mcen[mtri_n][1]=(float)scroll_y;
+ mtri_n++;
+ return 1;
+}
+
+//Soft shadows: every 3D object (ship, enemy, obstacle, crystal...) darkens the tunnel surface behind it, i.e. radially
+//outward from the tunnel axis. The silhouette of the object is rasterized into a small mask, blurred and
+//multiplied onto the already rendered tunnel (before stars and models are drawn).
+static void HR_DrawShadows(void)
+{
+ const float S=(float)hr_w/320.0f;
+ static float *m1=NULL,*m2=NULL;
+ static size_t mcap=0;
+ int i=0;
+ while(i<mtri_n)
+ {
+  int j=i;
+  while(j<mtri_n&&mobj[j]==mobj[i])j++;
+
+  //silhouette bounds in hires pixels (opaque triangles only)
+  float mnx=1e9f,mny=1e9f,mxx=-1e9f,mxy=-1e9f;
+  int cnt=0;
+  for(int t=i;t<j;t++)
+  {
+   if(mtri[t].gh)continue;
+   for(int k=0;k<3;k++)
+   {
+    float x=(mtri[t].x[k]+mwin[t][0])*S,y=(mtri[t].y[k]+mwin[t][1])*S;
+    if(x<mnx)mnx=x;
+    if(x>mxx)mxx=x;
+    if(y<mny)mny=y;
+    if(y>mxy)mxy=y;
+   }
+   cnt++;
+  }
+  if(cnt&&mxx-mnx<hr_w&&mxy-mny<hr_h)
+  {
+   float size=mxx-mnx>mxy-mny?mxx-mnx:mxy-mny;
+   float cxo=(mnx+mxx)*0.5f,cyo=(mny+mxy)*0.5f;
+   float tcx=(mwin[i][0]+mcen[i][0])*S,tcy=(mwin[i][1]+mcen[i][1])*S;
+   float dx=cxo-tcx,dy=cyo-tcy,dl=sqrtf(dx*dx+dy*dy);
+   if(dl<2.0f){dx=0;dy=1;}else{dx/=dl;dy/=dl;}
+   float off=0.22f*size;
+   float sx=dx*off,sy=dy*off;                       //shadow offset (outward)
+   float blur=0.12f*size+2.0f;
+
+   const int f=2;                                   //mask is half resolution
+   int mrg=(int)ceilf(blur*2.0f)+2;
+   int bx0=(int)floorf(mnx+sx)-mrg,by0=(int)floorf(mny+sy)-mrg;
+   int bx1=(int)ceilf(mxx+sx)+mrg,by1=(int)ceilf(mxy+sy)+mrg;
+   int mw=(bx1-bx0)/f+1,mh=(by1-by0)/f+1;
+   if(mw>0&&mh>0&&(size_t)mw*mh<4000000u)
+   {
+    if((size_t)mw*mh>mcap)
+    {
+     free(m1);free(m2);
+     mcap=(size_t)mw*mh;
+     m1=(float*)malloc(sizeof(float)*mcap);
+     m2=(float*)malloc(sizeof(float)*mcap);
+    }
+    if(m1&&m2)
+    {
+     memset(m1,0,sizeof(float)*(size_t)mw*mh);
+     for(int t=i;t<j;t++)
+     {
+      if(mtri[t].gh)continue;
+      float X[3],Y[3];
+      for(int k=0;k<3;k++)
+      {
+       X[k]=((mtri[t].x[k]+mwin[t][0])*S+sx-bx0)/f;
+       Y[k]=((mtri[t].y[k]+mwin[t][1])*S+sy-by0)/f;
+      }
+      //both windings: the shadow is the silhouette
+      float area=(X[1]-X[0])*(Y[2]-Y[0])-(Y[1]-Y[0])*(X[2]-X[0]);
+      if(area==0)continue;
+      float inv=1.0f/area;
+      int x0=(int)floorf(fminf(X[0],fminf(X[1],X[2]))),x1=(int)ceilf(fmaxf(X[0],fmaxf(X[1],X[2])));
+      int y0=(int)floorf(fminf(Y[0],fminf(Y[1],Y[2]))),y1=(int)ceilf(fmaxf(Y[0],fmaxf(Y[1],Y[2])));
+      if(x0<0)x0=0;
+      if(y0<0)y0=0;
+      if(x1>mw)x1=mw;
+      if(y1>mh)y1=mh;
+      for(int y=y0;y<y1;y++)
+       for(int x=x0;x<x1;x++)
+       {
+        float px=x+0.5f,py=y+0.5f;
+        float e0=((X[2]-X[1])*(py-Y[1])-(Y[2]-Y[1])*(px-X[1]))*inv;
+        float e1=((X[0]-X[2])*(py-Y[2])-(Y[0]-Y[2])*(px-X[2]))*inv;
+        float e2=((X[1]-X[0])*(py-Y[0])-(Y[1]-Y[0])*(px-X[0]))*inv;
+        if(e0>=0&&e1>=0&&e2>=0)m1[(size_t)y*mw+x]=1.0f;
+       }
+     }
+
+     //separable box blur, 3 passes (approximates a gaussian)
+     int rb=(int)(blur/f+0.5f);
+     if(rb<1)rb=1;
+     for(int pass=0;pass<3;pass++)
+     {
+      for(int y=0;y<mh;y++) //horizontal m1 -> m2
+      {
+       float acc=0;
+       const float *s=m1+(size_t)y*mw;float *d=m2+(size_t)y*mw;
+       for(int x=-rb;x<=rb;x++)acc+=(x>=0&&x<mw)?s[x]:0.0f;
+       for(int x=0;x<mw;x++)
+       {
+        d[x]=acc/(2*rb+1);
+        int a=x+rb+1,r=x-rb;
+        acc+=(a<mw?s[a]:0.0f)-(r>=0?s[r]:0.0f);
+       }
+      }
+      for(int x=0;x<mw;x++) //vertical m2 -> m1
+      {
+       float acc=0;
+       for(int y=-rb;y<=rb;y++)acc+=(y>=0&&y<mh)?m2[(size_t)y*mw+x]:0.0f;
+       for(int y=0;y<mh;y++)
+       {
+        m1[(size_t)y*mw+x]=acc/(2*rb+1);
+        int a=y+rb+1,r=y-rb;
+        acc+=(a<mh?m2[(size_t)a*mw+x]:0.0f)-(r>=0?m2[(size_t)r*mw+x]:0.0f);
+       }
+      }
+     }
+
+     //multiply onto the tunnel, only inside the window the object belongs to
+     int wx0=(int)floorf(mwin[i][0]*S+0.5f),wy0=(int)floorf(mwin[i][1]*S+0.5f);
+     int wx1=(int)floorf((mwin[i][0]+mwin[i][2])*S+0.5f),wy1=(int)floorf((mwin[i][1]+mwin[i][3])*S+0.5f);
+     if(wx1>hr_w)wx1=hr_w;
+     if(wy1>hr_h)wy1=hr_h;
+     const float strength=0.75f;
+     for(int y=by0;y<by1;y++)
+     {
+      if(y<wy0||y>=wy1)continue;
+      for(int x=bx0;x<bx1;x++)
+      {
+       if(x<wx0||x>=wx1)continue;
+       int mx=(x-bx0)/f,my=(y-by0)/f;
+       if(mx>=mw||my>=mh)continue;
+       float m=m1[(size_t)my*mw+mx]*strength;
+       if(m<=0.004f)continue;
+       u32 o=hr_buf[(size_t)y*hr_w+x];
+       float k=1.0f-m;
+       u32 R=(u32)(((o>>16)&255)*k),G=(u32)(((o>>8)&255)*k),B=(u32)((o&255)*k);
+       hr_buf[(size_t)y*hr_w+x]=0xFF000000u|(R<<16)|(G<<8)|B;
+      }
+     }
+    }
+   }
+  }
+  i=j;
+ }
+}
+
+//Bullet lights: every shot lights up the tunnel surface around it. The glow is added to the tunnel image
+//(before stars and models), weighted by the brightness of the surface so that the empty black end of the tunnel stays dark.
+static void HR_DrawBulletLights(const u32 *pal32)
+{
+ const float S=(float)hr_w/320.0f;
+ int i=0;
+ while(i<mtri_n)
+ {
+  int j=i;
+  while(j<mtri_n&&mobj[j]==mobj[i])j++;
+  if(mbullet[i])
+  {
+   float mnx=1e9f,mny=1e9f,mxx=-1e9f,mxy=-1e9f,cr=0,cg=0,cb=0;
+   for(int t=i;t<j;t++)
+   {
+    for(int k=0;k<3;k++)
+    {
+     float x=(mtri[t].x[k]+mwin[t][0])*S,y=(mtri[t].y[k]+mwin[t][1])*S;
+     if(x<mnx)mnx=x;
+     if(x>mxx)mxx=x;
+     if(y<mny)mny=y;
+     if(y>mxy)mxy=y;
+    }
+    u32 c;
+    if(mtri[t].type<=1||!mtri[t].tex)c=pal32[mtri[t].colour&255];
+    else c=pal32[mtri[t].tex[(((int)mtri[t].v[0])&255)*256+(((int)mtri[t].u[0])&255)]];
+    cr+=(float)((c>>16)&255);cg+=(float)((c>>8)&255);cb+=(float)(c&255);
+   }
+   int n=j-i;
+   cr/=n;cg/=n;cb/=n;
+   float mx=cr>cg?cr:cg;if(cb>mx)mx=cb;
+   if(mx<1.0f){cr=cg=cb=255.0f;mx=255.0f;}
+   float k=255.0f/mx;                       //normalize to full brightness, keep the hue
+   cr=cr*k/255.0f;cg=cg*k/255.0f;cb=cb*k/255.0f;
+
+   float size=mxx-mnx>mxy-mny?mxx-mnx:mxy-mny;
+   float R=size*4.5f+3.0f*S;
+   float cx=(mnx+mxx)*0.5f,cy=(mny+mxy)*0.5f;
+   int wx0=(int)floorf(mwin[i][0]*S+0.5f),wy0=(int)floorf(mwin[i][1]*S+0.5f);
+   int wx1=(int)floorf((mwin[i][0]+mwin[i][2])*S+0.5f),wy1=(int)floorf((mwin[i][1]+mwin[i][3])*S+0.5f);
+   if(wx1>hr_w)wx1=hr_w;
+   if(wy1>hr_h)wy1=hr_h;
+   int x0=(int)floorf(cx-R),x1=(int)ceilf(cx+R),y0=(int)floorf(cy-R),y1=(int)ceilf(cy+R);
+   if(x0<wx0)x0=wx0;
+   if(y0<wy0)y0=wy0;
+   if(x1>wx1)x1=wx1;
+   if(y1>wy1)y1=wy1;
+   const float inv=1.0f/(R*R);
+   for(int y=y0;y<y1;y++)
+    for(int x=x0;x<x1;x++)
+    {
+     float dx=x+0.5f-cx,dy=y+0.5f-cy;
+     float q=(dx*dx+dy*dy)*inv;
+     if(q>=1.0f)continue;
+     float g=1.0f-q;g*=g;                     //falloff
+     u32 o=hr_buf[(size_t)y*hr_w+x];
+     float orr=(float)((o>>16)&255),og=(float)((o>>8)&255),ob=(float)(o&255);
+     float lum=(orr*0.30f+og*0.59f+ob*0.11f)*(1.0f/255.0f);
+     float w=g*(0.06f+lum*1.8f)*0.55f;          //lights the surface proportionally to its own brightness
+     int Rr=(int)(orr+255.0f*cr*w),Gg=(int)(og+255.0f*cg*w),Bb=(int)(ob+255.0f*cb*w);
+     if(Rr>255)Rr=255;
+     if(Gg>255)Gg=255;
+     if(Bb>255)Bb=255;
+     hr_buf[(size_t)y*hr_w+x]=0xFF000000u|((u32)Rr<<16)|((u32)Gg<<8)|(u32)Bb;
+    }
+  }
+  i=j;
+ }
+}
+
+//Starfield: in high resolution mode the stars are not drawn into the 320x200 buffer. Instead the same star
+//sequence is evaluated with sub-pixel precision and drawn as single pixels, with the star count scaled
+//by the resolution (extra stars continue the sequence with shifted phases).
+static int TL_Stars(i16 a1,int n)
+{
+ if(!hr_ok||tl_n<=0)return 0;
+ TunLayer &L=tl[tl_n-1];
+ if(!L.snapped)return 0;
+ const float S=(float)hr_w/320.0f;
+ float m=S*0.9f; //star count grows with the resolution (linearly, so the sky does not turn into dust)
+ if(m<1.0f)m=1.0f;
+ L.stars=1;
+ L.star_a1=a1;
+ L.star_n=(int)(n*m);
+ L.star_sx=scroll_x;
+ L.star_sy=scroll_y;
+ L.star_ww=vec_window_width;
+ L.star_wh=vec_window_height;
+ return 1;
+}
+
+static void HR_DrawStars(const TunLayer &L,const u32 *pal32)
+{
+ const float S=(float)hr_w/320.0f;
+ const int a1=(u16)L.star_a1;
+ for(int k=0;k<L.star_n;k++)
+ {
+  int ex=k>>11; //after 2048 stars the original sequence repeats: shift the phases to get new stars
+  int v9=((8*(a1&0xFF))+111*k+ex*53)&0x7FF;
+  int v5=((a1>>8)+78*k+ex*29)&0xFF;
+  int v7=(k+ex*97)&0xFF;
+
+  int sxv=(int)(u32)((u32)sintable[v9]*sts[2*v7])>>10;
+  int syv=(int)(u32)((u32)costable[v9]*sts[2*v7+1])>>10;
+  double px=(double)sxv/(v5+57)+L.star_sx;
+  double py=L.star_sy-(double)syv/(v5+57);
+  if(px<0||py<0||px>=L.star_ww||py>=L.star_wh)continue;
+  int ix=(int)px,iy=(int)py;
+  if(ix>=L.w||iy>=L.h)continue;
+  if(L.snap[iy*L.w+ix]!=0)continue; //stars only show on the black background, like the original
+
+  int col;
+  if(v5<=194)col=(v7&0x3F)+32;
+  else col=(u8)byte_29F6DC[256*((256-v5)>>1)+(v7&0x3F)];
+  //per star pseudo random size and brightness: most stars are dim and small, a few are bright and larger
+  u32 h=(u32)(k+1)*2654435761u;
+  h^=h>>15;h*=2246822519u;h^=h>>13;
+  float r1=(float)(h&255)*(1.0f/255.0f),r2=(float)((h>>8)&255)*(1.0f/255.0f);
+  float bright=0.30f+0.70f*r1*r1;
+  float rad=S*(0.22f+0.28f*r2*r1);       //radius in screen pixels: ~1.3 .. 3 at 6x
+  if(rad<1.0f)rad=1.0f;
+  if(v5>194)bright*=(float)(256-v5)/62.0f+0.1f; //stars fade in with the original near-fade
+  if(bright>1.0f)bright=1.0f;
+  float cx=(L.x0+(float)px)*S,cy=(L.y0+(float)py)*S;
+  u32 cc=pal32[col&255];
+  float cr=(float)((cc>>16)&255),cg=(float)((cc>>8)&255),cb=(float)(cc&255);
+  int ri=(int)ceilf(rad+0.5f);
+  int xc=(int)cx,yc=(int)cy;
+  for(int yy=yc-ri;yy<=yc+ri;yy++)
+  {
+   if(yy<0||yy>=hr_h)continue;
+   for(int xx=xc-ri;xx<=xc+ri;xx++)
+   {
+    if(xx<0||xx>=hr_w)continue;
+    float dx=xx+0.5f-cx,dy=yy+0.5f-cy;
+    float a=rad+0.5f-sqrtf(dx*dx+dy*dy);
+    if(a<=0)continue;
+    if(a>1.0f)a=1.0f;
+    a*=bright;
+    u32 o=hr_buf[(size_t)yy*hr_w+xx];
+    float orr=(float)((o>>16)&255),og=(float)((o>>8)&255),ob=(float)(o&255);
+    int R=(int)(orr+(cr-orr)*a+0.5f),G=(int)(og+(cg-og)*a+0.5f),B=(int)(ob+(cb-ob)*a+0.5f);
+    hr_buf[(size_t)yy*hr_w+xx]=0xFF000000u|((u32)R<<16)|((u32)G<<8)|(u32)B;
+   }
+  }
+ }
+}
+
+static void HR_Destroy(void)
+{
+ if(hr_tex)SDL_DestroyTexture(hr_tex);
+ if(ovl_small)SDL_DestroyTexture(ovl_small);
+ if(ovl_big)SDL_DestroyTexture(ovl_big);
+ hr_tex=ovl_small=ovl_big=NULL;
+ free(hr_buf);hr_buf=NULL;
+ free(ml_buf);ml_buf=NULL;ml_size=0;
+ HR_Free();
+ hr_ok=0;
+}
+
+static void HR_Create(void) //(re)builds the hires resources for the current renderer output size
+{
+ int ow,oh;
+ SDL_GetRendererOutputSize(renderer,&ow,&oh);
+ if(ow==hr_outw&&oh==hr_outh)return;
+
+ HR_Destroy();
+ hr_outw=ow;hr_outh=oh;
+
+ float s=(float)ow/320.0f;
+ if((float)oh/200.0f<s)s=(float)oh/200.0f;
+ if(s>6.0f)s=6.0f;       //tunnel is rendered at most 1920x1200 and filtered up to the screen
+ if(s<1.5f)return;       //small window: keep the plain 320x200 path
+
+ HR_Setup(s,&hr_w,&hr_h);
+ if(hr_w<=0)return;
+ hr_buf=(u32*)malloc(sizeof(u32)*hr_w*hr_h);
+ if(!hr_buf){HR_Destroy();hr_outw=ow;hr_outh=oh;return;}
+
+ SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"linear");
+ hr_tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,hr_w,hr_h);
+ ovl_big=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_TARGET,320*6,200*6);
+ SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"nearest");
+ ovl_small=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,320,200);
+ if(!hr_tex||!ovl_big||!ovl_small){HR_Destroy();hr_outw=ow;hr_outh=oh;return;}
+
+ SDL_SetTextureBlendMode(hr_tex,SDL_BLENDMODE_NONE);
+ SDL_SetTextureBlendMode(ovl_small,SDL_BLENDMODE_NONE);
+ SDL_SetTextureBlendMode(ovl_big,SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD,
+                                                            SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,SDL_BLENDOPERATION_ADD));
+ hr_ok=1;
+}
+
+static void ToScreenHires(void)
+{
+ const u8 *scr=(const u8*)(SP<u8>)WScreen;
+
+ u32 pal32[256];
+ for(int i=0;i<256;i++)
+ {
+  u32 r=(Palette[i*3+2]*255+31)/63;
+  u32 g=(Palette[i*3+1]*255+31)/63;
+  u32 bl=(Palette[i*3  ]*255+31)/63;
+  pal32[i]=0xFF000000u|(r<<16)|(g<<8)|bl;
+ }
+
+ for(int i=0;i<320*200;i++)ovl[i]=pal32[scr[i]];
+
+ int layers=0;
+ for(int n=0;n<tl_n;n++)
+ {
+  TunLayer &L=tl[n];
+  if(!L.snapped)continue;
+  layers++;
+  for(int y=0;y<L.h;y++)
+  {
+   const u8 *s=scr+(L.y0+y)*320+L.x0;
+   const u8 *t=L.snap+y*L.w;
+   u32 *o=ovl+(L.y0+y)*320+L.x0;
+   for(int x=0;x<L.w;x++)if(s[x]==t[x])o[x]=0; //untouched tunnel pixel: transparent, hires tunnel shows through
+  }
+ }
+
+ if(layers)
+ {
+  memset(hr_buf,0,sizeof(u32)*hr_w*hr_h);
+  for(int n=0;n<tl_n;n++)
+  {
+   TunLayer &L=tl[n];
+   if(!L.snapped)continue;
+   HR_RenderTunnel(hr_buf,hr_w,L.x0,L.y0,L.w,L.h,L.sx,L.sy,L.tex,L.scroll,pal32);
+  }
+
+  HR_DrawShadows();
+  HR_DrawBulletLights(pal32);
+
+  for(int n=0;n<tl_n;n++)
+  {
+   TunLayer &L=tl[n];
+   if(L.snapped&&L.stars)HR_DrawStars(L,pal32);
+  }
+
+  if(mtri_n>0)
+  {
+   //models go into a supersampled premultiplied layer, which is box-filtered down (smooth edges) and composited over the tunnel
+   const int ss=((size_t)hr_w*hr_h*9<=21000000u)?3:2;
+   const int lw=hr_w*ss,lh=hr_h*ss;
+   if(ml_size!=(size_t)lw*lh)
+   {
+    free(ml_buf);
+    ml_size=(size_t)lw*lh;
+    ml_buf=(u32*)calloc(ml_size,sizeof(u32));
+   }
+   if(ml_buf)
+   {
+    int bx0=hr_w,by0=hr_h,bx1=0,by1=0;
+    for(int i=0;i<mtri_n;i++)
+    {
+     HRTri t;
+     int ax0,ay0,ax1,ay1;
+     if(!MT_Prepare(i,ss,&t,&ax0,&ay0,&ax1,&ay1))continue;
+     if(ax0<bx0)bx0=ax0;
+     if(ay0<by0)by0=ay0;
+     if(ax1>bx1)bx1=ax1;
+     if(ay1>by1)by1=ay1;
+    }
+    if(bx0<bx1&&by0<by1)
+    {
+     for(int y=by0*ss;y<by1*ss;y++)memset(ml_buf+(size_t)y*lw+bx0*ss,0,sizeof(u32)*(bx1-bx0)*ss);
+     for(int i=0;i<mtri_n;i++)
+     {
+      HRTri t;
+      int ax0,ay0,ax1,ay1;
+      if(!MT_Prepare(i,ss,&t,&ax0,&ay0,&ax1,&ay1))continue;
+      HR_DrawTri(ml_buf,lw,&t,pal32,1);
+     }
+     HR_CompositeLayer(hr_buf,hr_w,ml_buf,lw,ss,bx0,by0,bx1,by1);
+    }
+   }
+  }
+  SDL_UpdateTexture(hr_tex,NULL,hr_buf,hr_w*4);
+ }
+ SDL_UpdateTexture(ovl_small,NULL,ovl,320*4);
+
+ SDL_SetRenderTarget(renderer,ovl_big);
+ SDL_RenderCopy(renderer,ovl_small,NULL,NULL);
+ SDL_SetRenderTarget(renderer,NULL);
+ SDL_RenderClear(renderer);
+ if(layers)SDL_RenderCopy(renderer,hr_tex,NULL,NULL);
+ SDL_RenderCopy(renderer,ovl_big,NULL,NULL);
+ SDL_RenderPresent(renderer);
+}
+
+void ToScreen(void) //copies the game video buffer to SDL2 (palette conversion and output to the window)
+{
+ HR_Create();
+ if(hr_ok)
+ {
+  ToScreenHires();
+  tl_n=0;
+  mtri_n=0;
+  cur_obj=0;
+  return;
+ }
+ tl_n=0;
+ mtri_n=0;
+ cur_obj=0;
+
  for(int i=0;i<320*200;i++)VRAMBuffer[i]= /* ((u8*)WScreen)[i]; */ PAL16[((u8*)(SP<u8>)WScreen)[i]]; //Paletted 256 col. to Direct 64K col.
 
- SDL_RenderClear(renderer);
  SDL_UpdateTexture(texture,NULL,VRAMBuffer,320*2);
- SDL_RenderCopy(renderer,texture,NULL,NULL);
+ if(texture_big)
+ {
+  SDL_SetRenderTarget(renderer,texture_big);
+  SDL_RenderCopy(renderer,texture,NULL,NULL);
+  SDL_SetRenderTarget(renderer,NULL);
+  SDL_RenderClear(renderer);
+  SDL_RenderCopy(renderer,texture_big,NULL,NULL);
+ }
+ else
+ {
+  SDL_RenderClear(renderer);
+  SDL_RenderCopy(renderer,texture,NULL,NULL);
+ }
  SDL_RenderPresent(renderer);
 }
 
@@ -425,6 +1073,8 @@ void CPP_ResetMemory(void)
 
 void CPP_ResetScreen() //SDL2
 {
+ HR_Destroy();
+ if(texture_big)SDL_DestroyTexture(texture_big);
  SDL_DestroyTexture(texture);
  SDL_DestroyRenderer(renderer);
  SDL_DestroyWindow(window);
@@ -1054,6 +1704,9 @@ u16 CPP_move_it(int a1, int a2, int a3, i16 a4, i16 a5, int a6) //FINAL
   int v27; // [esp+84h] [ebp+20h]
   int v28; // [esp+88h] [ebp+24h]
 
+  MT_BeginObject();
+  static double hx[1024], hy[1024]; //sub-pixel vertex positions for the high resolution renderer
+
   v21 = (char *) object3ds + 16 * a6;
   v19 = (u32 *)(SP<u32>)*((u32 *)v21 + 2);      //v19 = (u32 *)*((u32 *)v21 + 2);
   v23 = (u32 *) polypoints;
@@ -1081,6 +1734,11 @@ u16 CPP_move_it(int a1, int a2, int a3, i16 a4, i16 a5, int a6) //FINAL
 
     *v23 = (8 * (256 - (a3 >> 8)) * v15 + 4 * (long long)(-v14 * v11 + v9 * v15)  ) / v8 + scroll_x; //overflow fix
     v23[1] = (4 * (long long)(-v15 * v11 - v9 * v14) - v14 * 5 * (256 - (a3 >> 8))) / v8 + scroll_y; //overflow fix
+    if ( i < 1024 )
+    {
+      hx[i] = ((double)(8 * (256 - (a3 >> 8)) * v15 + 4 * (long long)(-v14 * v11 + v9 * v15))) / v8 + scroll_x;
+      hy[i] = ((double)(4 * (long long)(-v15 * v11 - v9 * v14) - v14 * 5 * (256 - (a3 >> 8)))) / v8 + scroll_y;
+    }
     v19 += 3;
     v23 += 6;
   }
@@ -1129,7 +1787,8 @@ LABEL_34:
         *((u32 *)v18 + 4) = (u8)j[14] << 16;
 
 LABEL_37:
-        CPP_trig((int*)v20,(int*)v7,(int*)v18);
+        if ( !(MT_Active() && MT_Add(j, hx, hy, (u8)v21[6])) )
+          CPP_trig((int*)v20,(int*)v7,(int*)v18);
 
         goto LABEL_10;
       }
@@ -1224,6 +1883,7 @@ int CPP_draw_ships(void) //FINAL
       if ( !*(UA<u32> *)(u32*)(SP<u32>)v3 || i >= 0x60u )
         break;
 
+      MT_SetItem(*(UA<u32> *)(u32*)(SP<u32>)v3);
       CPP_move_it(
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v3 + 4),
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v3 + 6) - 1792,
@@ -1244,6 +1904,7 @@ int CPP_draw_ships(void) //FINAL
 
     for ( j = 0; *(UA<u32> *)(u32*)(SP<u32>)v1 && j < 0x60u; ++j )
     {
+      MT_SetItem(*(UA<u32> *)(u32*)(SP<u32>)v1);
       CPP_move_it(
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v1 + 4),
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v1 + 6) - 1792,
@@ -1267,6 +1928,7 @@ int CPP_draw_ships(void) //FINAL
       if ( !*(UA<u32> *)(u32*)(SP<u32>)v2 || k >= 0x60u )
         break;
 
+      MT_SetItem(*(UA<u32> *)(u32*)(SP<u32>)v2);
       CPP_move_it(
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v2 + 4),
         *(u16 *)(SP<u16>)(*(UA<u32> *)(u32*)(SP<u32>)v2 + 6) - 1792,
@@ -3550,6 +4212,7 @@ int CPP_next_frames(void) //FINAL
 
 void CPP_omni_map(int a1, int a2, i16 a3) //FINAL
 {
+  TL_Begin(a2, a3);
   int v3; // ecx
   unsigned int v4; // eax
   u16 *v5; // esi
@@ -3809,6 +4472,9 @@ int CPP_fade_zone(unsigned int a1, int a2, int a3, int a4) //FINAL
 
 int CPP_new_starfield(i16 a1, int a2) //FINAL
 {
+  TL_Snap();
+  if ( TL_Stars(a1, a2) )
+    return a2;
   int result; // eax
   char v3; // dl
   int v4; // [esp+0h] [ebp-24h]
@@ -9440,6 +10106,11 @@ void CPP_KInt(void) //SDL2
 
    case SDL_KEYDOWN:
      sdlk=Event.key.keysym.scancode;
+     if(sdlk==SDL_SCANCODE_F11) //toggle fullscreen
+     {
+      if(!Event.key.repeat)SDL_SetWindowFullscreen(window,(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN_DESKTOP)?0:SDL_WINDOW_FULLSCREEN_DESKTOP);
+      break;
+     }
      if((sdlk>=4)&&(sdlk<=44))index=in_al_60h[sdlk-4];
 
      KeyOn[index]=1;
@@ -9720,7 +10391,9 @@ void CPP_SetupScreenMCGA(u8 *a1) //SDL2
   exit(-1);
  }
 
- window=SDL_CreateWindow("Tube64",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,320*SCALE,200*SCALE,SDL_WINDOW_SHOWN);
+ //SCALE>0: window 320*SCALE x 200*SCALE. SCALE<=0: borderless fullscreen at desktop resolution (e.g. 1920x1080), 16:10 picture with black bars, F11 toggles
+ if(SCALE>0)window=SDL_CreateWindow("Tube64",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,320*SCALE,200*SCALE,SDL_WINDOW_SHOWN);
+ else window=SDL_CreateWindow("Tube64",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,1728,1080,SDL_WINDOW_SHOWN|SDL_WINDOW_FULLSCREEN_DESKTOP);
  if(!window)
  {
   printf("error!\n");
@@ -9734,12 +10407,17 @@ void CPP_SetupScreenMCGA(u8 *a1) //SDL2
   exit(-1);
  }
 
+ SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"nearest");
  texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGB565,SDL_TEXTUREACCESS_TARGET,320,200);
+ SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"linear");
+ texture_big=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGB565,SDL_TEXTUREACCESS_TARGET,320*6,200*6); //if it fails, falls back to direct output
  if(!texture)
  {
   printf("error!\n");
   exit(-1);
  }
+
+ SDL_RenderSetLogicalSize(renderer,320,200); //keeps 16:10 aspect, letterboxes to any window/screen size
 
  SDL_SetRenderDrawColor(renderer,0,0,0,255);
 
