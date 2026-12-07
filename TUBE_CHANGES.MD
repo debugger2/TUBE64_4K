@@ -28,6 +28,15 @@
 - Пули подсвечивают стенки тоннеля (`HR_DrawBulletLights`), радиус `size*4.5 + 3*S`.
 - Яркость блика уменьшена на 50% (множитель `1.1` -> `0.55`).
 
+## 7. Longer view distance
+- `Depth Stretch` (last setting of `bin/tube.cfg`, default 1.44, 1.0 = original): the tunnel rings and the depth of every object are stretched by the same factor (`HR_DepthK`, `Game/hires.cpp`; objects in `CPP_move_it`).
+- The game logic still uses 16-bit depth, so spawn distances and speeds are unchanged. A real 32-bit depth would need a rewrite of about 30 depth updates and the level event triggers, and was not done.
+- Stars are now tested per pixel against the hi-res tunnel (they no longer show over the tunnel).
+
+## 8. Hotkeys (any time in the game, no cheat code)
+- `=` / numpad `+`: add a life (`CPP_add_extra_life`), `I`: invincibility toggle (`hk_god`), `L`: finish the level (`race_finished`).
+- The original cheat code (`jty` as the high score name) is untouched.
+
 ## Изменённые файлы
 - `Tube64/Game/hires.cpp`, `Tube64/Game/hires.h` — новые.
 - `Tube64/Game/tube.cpp` (кодировка cp1251) — интеграция рендерера, перехват отрисовки моделей, звёзд, теней, бликов.

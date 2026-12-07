@@ -1,5 +1,7 @@
 #ifndef _HIRES_H_
 #define _HIRES_H_
+extern float HR_DepthK; //view distance multiplier (tunnel length and object depth), 1.0 = original game, set by "Depth Stretch" in tube.cpp config
+#define HR_DEPTH_K HR_DepthK
 
 #include <stdint.h>
 

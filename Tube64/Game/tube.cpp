@@ -203,6 +203,9 @@ int CPP_count_swamp_anims(u8 a1);							//OK
 
 char aHighScoresNNjo[]="     HIGH SCORES/n/nJONTY.........1000000/nMARK...........100000/nGLENN...........10000/nSEAN.............1000/nDARREN...........1000/nRUSSELL...........100/nDANIEL.............10/nSIMON...............8/nALEX................6/nRICHARD.............0/n\0\x90";
 
+//hotkeys that work at any time during the game (without the jty cheat code): = / numpad + adds a life, I toggles invincibility, L skips the level
+static int hk_life=0,hk_next=0,hk_god_t=0,hk_god=0;
+
 int SCALE=1; //для масштабирования окна
 
 u8 Palette[256*3];         //эмуляция палитры VGA 6:6:6
@@ -651,7 +654,7 @@ static void HR_DrawStars(const TunLayer &L,const u32 *pal32)
   if(px<0||py<0||px>=L.star_ww||py>=L.star_wh)continue;
   int ix=(int)px,iy=(int)py;
   if(ix>=L.w||iy>=L.h)continue;
-  if(L.snap[iy*L.w+ix]!=0)continue; //stars only show on the black background, like the original
+  //stars only show on the black background, like the original: tested per pixel against the hires tunnel (it is stretched, the 320x200 snapshot is not)
 
   int col;
   if(v5<=194)col=(v7&0x3F)+32;
@@ -683,6 +686,7 @@ static void HR_DrawStars(const TunLayer &L,const u32 *pal32)
     a*=bright;
     u32 o=hr_buf[(size_t)yy*hr_w+xx];
     float orr=(float)((o>>16)&255),og=(float)((o>>8)&255),ob=(float)(o&255);
+    {float mx=orr>og?orr:og;if(ob>mx)mx=ob;if(mx>=24.0f)continue;a*=1.0f-mx*(1.0f/24.0f);}
     int R=(int)(orr+(cr-orr)*a+0.5f),G=(int)(og+(cg-og)*a+0.5f),B=(int)(ob+(cb-ob)*a+0.5f);
     hr_buf[(size_t)yy*hr_w+xx]=0xFF000000u|((u32)R<<16)|((u32)G<<8)|(u32)B;
    }
@@ -917,6 +921,14 @@ void ReadConfig(void) //считывает конфигурацию из файла. Если файла нет, то дефо
  fgets(nanobuf,sizeof(nanobuf),f);
  fscanf(f,"%d\n",&tmp);
  SCALE=tmp;
+
+ //optional: view distance multiplier (1.0 - original depth)
+ memset(nanobuf,0,sizeof(nanobuf));
+ if(fgets(nanobuf,sizeof(nanobuf),f)&&fgets(nanobuf,sizeof(nanobuf),f))
+ {
+  float k=(float)atof(nanobuf);
+  if(k>=1.0f&&k<=2.0f)HR_DepthK=k;
+ }
 
  fclose(f);
 
@@ -1707,6 +1719,8 @@ u16 CPP_move_it(int a1, int a2, int a3, i16 a4, i16 a5, int a6) //FINAL
   MT_BeginObject();
   static double hx[1024], hy[1024]; //sub-pixel vertex positions for the high resolution renderer
 
+  int a2s=a2;
+  if ( a2s>0 && MT_Active() ) a2s=(int)(a2s*HR_DEPTH_K); //view distance stretch, matches the tunnel (hires.cpp)
   v21 = (char *) object3ds + 16 * a6;
   v19 = (u32 *)(SP<u32>)*((u32 *)v21 + 2);      //v19 = (u32 *)*((u32 *)v21 + 2);
   v23 = (u32 *) polypoints;
@@ -1727,7 +1741,7 @@ u16 CPP_move_it(int a1, int a2, int a3, i16 a4, i16 a5, int a6) //FINAL
     v11 = (signed)(*v19 * v16 - v19[1] * v17) >> 16;
     v10 = (signed)(v19[1] * v16 + *v19 * v17) >> 16;
     v9 =  (signed)(v10 * v13 + v19[2] * v12) >> 16;
-    v8 = ((signed)((30 * (  (signed)(v10 * v12 - v19[2] * v13) >> 16) + a2) SHL6)) + 589824; //shift fix
+    v8 = ((signed)((30 * (  (signed)(v10 * v12 - v19[2] * v13) >> 16) + a2s) SHL6)) + 589824; //shift fix
 
     if ( v8 <= 0 )
       v8 = 1;
@@ -4691,6 +4705,36 @@ int CPP_do_tube(void) //FINAL
   u8 i; // [esp+28h] [ebp-8h]
   char v11; // [esp+2Ch] [ebp-4h]
 
+  if ( game_mode == 0 )
+  {
+    if ( hk_god_t )
+    {
+      hk_god_t = 0;
+      hk_god ^= 1;
+      SDL_SetWindowTitle(window, hk_god ? "Tube64 [INVINCIBLE]" : "Tube64");
+    }
+    if ( hk_life )
+    {
+      hk_life = 0;
+      for ( u8 hp = 0; hp < (u8)no_players; ++hp )
+        CPP_add_extra_life(hp);
+    }
+    if ( hk_next )
+    {
+      hk_next = 0;
+      if ( !race_finished )
+      {
+        race_finished = 1;
+        dword_256B60 = turn;
+        glob_value3 = dword_256B60;
+      }
+    }
+  }
+  else
+  {
+    hk_life = hk_next = hk_god_t = 0;
+  }
+
   v11 = 0;
   if ( !race_finished )
   {
@@ -4965,6 +5009,12 @@ int CPP_lose_life(u8 a3) //FINAL
 {
   int result; // eax
 
+  if ( hk_god )
+  {
+    *((u16 *) dword_256784 + 15 * a3 + 1) = 20;
+    return a3;
+  }
+
   CPP_do_death_sound(/*a1, a2,*/ a3, 1);
 
   --no_lives[a3];
@@ -5143,6 +5193,7 @@ LABEL_31:
     {
       if ( !*(UA<i32> *)((char *) players + 30 * a3) )
       {
+        if ( !hk_god )
         *((u16 *) dword_256784 + 15 * a3 + 1) -= *(UA<u16> *)(u16*)(SP<u16>)(a4 + 14);
         if ( *((i16 *) dword_256784 + 15 * a3 + 1) < 0 )
           CPP_lose_life(/*a1, a2,*/ a3);
@@ -10110,6 +10161,12 @@ void CPP_KInt(void) //SDL2
      {
       if(!Event.key.repeat)SDL_SetWindowFullscreen(window,(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN_DESKTOP)?0:SDL_WINDOW_FULLSCREEN_DESKTOP);
       break;
+     }
+     if(!Event.key.repeat)
+     {
+      if(sdlk==SDL_SCANCODE_EQUALS||sdlk==SDL_SCANCODE_KP_PLUS)hk_life=1;
+      else if(sdlk==SDL_SCANCODE_I)hk_god_t=1;
+      else if(sdlk==SDL_SCANCODE_L)hk_next=1;
      }
      if((sdlk>=4)&&(sdlk<=44))index=in_al_60h[sdlk-4];
 

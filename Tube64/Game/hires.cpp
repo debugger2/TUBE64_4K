@@ -15,6 +15,7 @@
 
 static int   map_w=0,map_h=0;
 static float map_scale=1.0f;
+float HR_DepthK=1.44f;
 static int32_t *map_u=NULL;   //texel position * 256 (edge based coordinates)
 static int32_t *map_v=NULL;
 static uint8_t *map_b=NULL;   //brightness 0..255
@@ -50,7 +51,7 @@ void HR_Setup(float scale,int *out_w,int *out_h)
    float dx=((x+0.5f)-cx)/S;
    float dy=((y+0.5f)-cy)/S;
    float rp=sqrtf((dx/8192.0f)*(dx/8192.0f)+(dy/5120.0f)*(dy/5120.0f));
-   float jf=(rp>1e-9f)?(1.0f/rp-36.0f):1000.0f;
+   float jf=(rp>1e-9f)?((1.0f/rp-36.0f)/HR_DEPTH_K):1000.0f;
    if(jf>255.5f)jf=255.5f;
    if(jf<0.0f)jf=0.0f;
 
